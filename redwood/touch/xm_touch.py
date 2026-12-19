@@ -106,6 +106,7 @@ sub(
 \tbool palm_active;
 \tbool charger_on;
 \tbool report_rate;
+\tbool suspended;
 \tint touch_mode[Touch_Mode_NUM][VALUE_TYPE_SIZE];
 """,
 )
@@ -311,7 +312,8 @@ static void goodix_berlin_game_work(struct work_struct *work)
 \t\tcontainer_of(work, struct goodix_berlin_core, game_work);
 
 \tmutex_lock(&cd->dt2w_lock);
-\tgoodix_berlin_send_game_locked(cd);
+\tif (!READ_ONCE(cd->suspended))
+\t\tgoodix_berlin_send_game_locked(cd);
 \tmutex_unlock(&cd->dt2w_lock);
 }
 
@@ -324,8 +326,9 @@ static void goodix_berlin_charger_work(struct work_struct *work)
 \tmutex_lock(&cd->dt2w_lock);
 \tif (supplied != cd->charger_on) {
 \t\tcd->charger_on = supplied;
-\t\tgoodix_berlin_send_bool_cmd_locked(cd, GOODIX_BERLIN_CMD_CHARGER,
-\t\t\t\t\t\t   supplied);
+\t\tif (!READ_ONCE(cd->suspended))
+\t\t\tgoodix_berlin_send_bool_cmd_locked(cd, GOODIX_BERLIN_CMD_CHARGER,
+\t\t\t\t\t\t\t   supplied);
 \t}
 \tmutex_unlock(&cd->dt2w_lock);
 }
@@ -336,7 +339,8 @@ static void goodix_berlin_reapply_work(struct work_struct *work)
 \t\tcontainer_of(work, struct goodix_berlin_core, reapply_work);
 
 \tmutex_lock(&cd->dt2w_lock);
-\tgoodix_berlin_reapply_locked(cd);
+\tif (!READ_ONCE(cd->suspended))
+\t\tgoodix_berlin_reapply_locked(cd);
 \tmutex_unlock(&cd->dt2w_lock);
 }
 
@@ -346,7 +350,8 @@ static int goodix_berlin_charger_cb(struct notifier_block *nb,
 \tstruct goodix_berlin_core *cd =
 \t\tcontainer_of(nb, struct goodix_berlin_core, charger_notifier);
 
-\tschedule_work(&cd->charger_work);
+\tif (!READ_ONCE(cd->suspended))
+\t\tschedule_work(&cd->charger_work);
 \treturn NOTIFY_OK;
 }
 
@@ -373,7 +378,8 @@ static void goodix_berlin_panel_event(enum panel_event_notifier_tag tag,
 \t}
 
 \tWRITE_ONCE(cd->screen_off, off);
-\tschedule_work(&cd->blank_work);
+\tif (!READ_ONCE(cd->suspended))
+\t\tschedule_work(&cd->blank_work);
 }
 
 static struct goodix_berlin_core *goodix_berlin_xm_cd;
@@ -420,7 +426,8 @@ static void goodix_berlin_apply_report_rate(struct goodix_berlin_core *cd, bool 
 \tcd->report_rate = on;
 \tcd->touch_mode[Touch_Report_Rate][SET_CUR_VALUE] = on ? 1 : 0;
 \tcd->touch_mode[Touch_Report_Rate][GET_CUR_VALUE] = on ? 1 : 0;
-\tgoodix_berlin_send_bool_cmd_locked(cd, GOODIX_BERLIN_CMD_REPORT_RATE, on);
+\tif (!READ_ONCE(cd->suspended))
+\t\tgoodix_berlin_send_bool_cmd_locked(cd, GOODIX_BERLIN_CMD_REPORT_RATE, on);
 \tmutex_unlock(&cd->dt2w_lock);
 }
 
@@ -447,7 +454,8 @@ static int goodix_berlin_xm_set_mode(int mode, int value)
 \t\t\tcd->fod_icon_status = on;
 \t\telse
 \t\t\tcd->nonui_status = on;
-\t\tgoodix_berlin_update_gesture_locked(cd);
+\t\tif (!READ_ONCE(cd->suspended))
+\t\t\tgoodix_berlin_update_gesture_locked(cd);
 \t\tmutex_unlock(&cd->dt2w_lock);
 \t\treturn 0;
 \t}
@@ -465,7 +473,7 @@ static int goodix_berlin_xm_set_mode(int mode, int value)
 \tcd->touch_mode[mode][GET_CUR_VALUE] = clamped;
 \tmutex_unlock(&cd->dt2w_lock);
 
-\tif (mode <= Touch_Panel_Orientation)
+\tif (mode <= Touch_Panel_Orientation && !READ_ONCE(cd->suspended))
 \t\tschedule_work(&cd->game_work);
 
 \treturn 0;
@@ -723,6 +731,23 @@ sub(
 }""",
     """\tstruct goodix_berlin_core *cd = dev_get_drvdata(dev);
 
+\t/*
+\t * Prevent new work from being scheduled and drain any in-flight work
+\t * (especially blank_work arming gesture mode) before disabling IRQ or
+\t * allowing the parent SPI controller to suspend.
+\t */
+\tWRITE_ONCE(cd->suspended, true);
+\tsmp_mb();
+\tcancel_delayed_work_sync(&cd->panel_work);
+\tflush_work(&cd->blank_work);
+\tflush_work(&cd->game_work);
+\tflush_work(&cd->charger_work);
+\tflush_work(&cd->reapply_work);
+\tcancel_work_sync(&cd->blank_work);
+\tcancel_work_sync(&cd->game_work);
+\tcancel_work_sync(&cd->charger_work);
+\tcancel_work_sync(&cd->reapply_work);
+
 \tdisable_irq(cd->irq);
 \tif (READ_ONCE(cd->gesture_mode))
 \t\treturn 0;
@@ -743,6 +768,8 @@ sub(
 \tenable_irq(cd->irq);""",
     """\tstruct goodix_berlin_core *cd = dev_get_drvdata(dev);
 \tint error;
+
+\tWRITE_ONCE(cd->suspended, false);
 
 \tif (READ_ONCE(cd->gesture_mode)) {
 \t\tenable_irq(cd->irq);

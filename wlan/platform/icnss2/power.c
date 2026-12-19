@@ -5,6 +5,7 @@
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/pinctrl/consumer.h>
@@ -950,6 +951,20 @@ int icnss_power_on_chain1_reg(struct icnss_priv *priv)
 
 void icnss_put_resources(struct icnss_priv *priv)
 {
+	WRITE_ONCE(priv->mem_base_va, NULL);
+	priv->mapped_mem_base_pa = 0;
+	priv->mapped_mem_base_size = 0;
+	WRITE_ONCE(priv->mhi_state_info_va, NULL);
+	priv->mapped_mhi_state_info_pa = 0;
+	if (priv->fw_lpass_shared_mem_mapped) {
+		dma_unmap_resource(&priv->pdev->dev, priv->fw_lpass_shared_mem,
+				   priv->fw_lpass_shared_mem_size,
+				   DMA_BIDIRECTIONAL, 0);
+		priv->fw_lpass_shared_mem = 0;
+		priv->fw_lpass_shared_mem_pa = 0;
+		priv->fw_lpass_shared_mem_size = 0;
+		priv->fw_lpass_shared_mem_mapped = false;
+	}
 	icnss_xo_trim_deinit(priv);
 	icnss_put_clk(priv);
 	icnss_put_vreg(priv);

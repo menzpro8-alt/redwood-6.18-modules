@@ -1409,38 +1409,91 @@ static int icnss_driver_event_server_arrive(struct icnss_priv *priv,
 			goto  cleanup_hw_poweroff;
 		}
 
-		if (priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].size)
-			priv->fw_lpass_shared_mem_size = priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].size;
+		{
+			phys_addr_t lpass_pa =
+				(phys_addr_t)priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].pa_addr;
+			size_t lpass_size =
+				priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].size;
 
-		if (priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].pa_addr) {
-			priv->fw_lpass_shared_mem = dma_map_resource(&priv->pdev->dev, (phys_addr_t)priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].pa_addr,
-								     priv->fw_lpass_shared_mem_size,
-								     DMA_BIDIRECTIONAL, 0);
+			if (priv->fw_lpass_shared_mem_mapped &&
+			    (priv->fw_lpass_shared_mem_pa != lpass_pa ||
+			     priv->fw_lpass_shared_mem_size != lpass_size)) {
+				dma_unmap_resource(&priv->pdev->dev,
+						   priv->fw_lpass_shared_mem,
+						   priv->fw_lpass_shared_mem_size,
+						   DMA_BIDIRECTIONAL, 0);
+				priv->fw_lpass_shared_mem = 0;
+				priv->fw_lpass_shared_mem_pa = 0;
+				priv->fw_lpass_shared_mem_size = 0;
+				priv->fw_lpass_shared_mem_mapped = false;
+			}
 
-			if (dma_mapping_error(&priv->pdev->dev, priv->fw_lpass_shared_mem)) {
-				icnss_pr_err("DMA map failed for lpass shared mem address:0x%llx\n",
-						priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].pa_addr);
+			if (lpass_pa && lpass_size && !priv->fw_lpass_shared_mem_mapped) {
+				dma_addr_t lpass_iova;
 
-				goto cleanup_hw_poweroff;
+				lpass_iova = dma_map_resource(&priv->pdev->dev,
+							      lpass_pa,
+							      lpass_size,
+							      DMA_BIDIRECTIONAL, 0);
+				if (dma_mapping_error(&priv->pdev->dev, lpass_iova)) {
+					icnss_pr_err("DMA map failed for lpass shared mem address:0x%llx\n",
+						     priv->shared_mem[WLFW_SHARED_MEM_CLIENT_XPAN_V01].pa_addr);
+
+					goto cleanup_hw_poweroff;
+				}
+				priv->fw_lpass_shared_mem = lpass_iova;
+				priv->fw_lpass_shared_mem_pa = lpass_pa;
+				priv->fw_lpass_shared_mem_size = lpass_size;
+				priv->fw_lpass_shared_mem_mapped = true;
 			}
 		}
 
-		priv->mem_base_va = devm_ioremap(&priv->pdev->dev,
-						 priv->mem_base_pa,
-						 priv->mem_base_size);
-		if (!priv->mem_base_va) {
-			icnss_pr_err("Ioremap failed for bar address\n");
-			goto cleanup_hw_poweroff;
+		if (!priv->mem_base_va ||
+		    priv->mapped_mem_base_pa != priv->mem_base_pa ||
+		    priv->mapped_mem_base_size != priv->mem_base_size) {
+			void __iomem *new_va;
+			void __iomem *old_va = priv->mem_base_va;
+
+			new_va = devm_ioremap(&priv->pdev->dev,
+					      priv->mem_base_pa,
+					      priv->mem_base_size);
+			if (!new_va) {
+				icnss_pr_err("Ioremap failed for bar address\n");
+				goto cleanup_hw_poweroff;
+			}
+			WRITE_ONCE(priv->mem_base_va, new_va);
+			priv->mapped_mem_base_pa = priv->mem_base_pa;
+			priv->mapped_mem_base_size = priv->mem_base_size;
+			if (old_va)
+				devm_iounmap(&priv->pdev->dev, old_va);
 		}
 
 		icnss_pr_dbg("Non-Secured Bar Address pa: %pa, va: 0x%pK\n",
 			     &priv->mem_base_pa,
 			     priv->mem_base_va);
 
-		if (priv->mhi_state_info_pa)
-			priv->mhi_state_info_va = devm_ioremap(&priv->pdev->dev,
-						priv->mhi_state_info_pa,
-						PAGE_SIZE);
+		if (priv->mhi_state_info_pa) {
+			if (!priv->mhi_state_info_va ||
+			    priv->mapped_mhi_state_info_pa != priv->mhi_state_info_pa) {
+				void __iomem *new_va;
+				void __iomem *old_va = priv->mhi_state_info_va;
+
+				new_va = devm_ioremap(&priv->pdev->dev,
+						      priv->mhi_state_info_pa,
+						      PAGE_SIZE);
+				WRITE_ONCE(priv->mhi_state_info_va, new_va);
+				priv->mapped_mhi_state_info_pa =
+					new_va ? priv->mhi_state_info_pa : 0;
+				if (old_va)
+					devm_iounmap(&priv->pdev->dev, old_va);
+			}
+		} else if (priv->mhi_state_info_va) {
+			void __iomem *old_va = priv->mhi_state_info_va;
+
+			WRITE_ONCE(priv->mhi_state_info_va, NULL);
+			priv->mapped_mhi_state_info_pa = 0;
+			devm_iounmap(&priv->pdev->dev, old_va);
+		}
 		if (!priv->mhi_state_info_va)
 			icnss_pr_err("Ioremap failed for MHI info address\n");
 
@@ -1541,6 +1594,15 @@ qmi_registered:
 	return ret;
 }
 
+static void icnss_smmu_flush_iotlb(struct icnss_priv *priv)
+{
+	if (!priv || !priv->smmu_s1_enable || !priv->iommu_domain)
+		return;
+
+	icnss_pr_dbg("Flushing SMMU IOTLB\n");
+	iommu_flush_iotlb_all(priv->iommu_domain);
+}
+
 static int icnss_driver_event_server_exit(struct icnss_priv *priv)
 {
 	if (!priv)
@@ -1549,6 +1611,7 @@ static int icnss_driver_event_server_exit(struct icnss_priv *priv)
 	icnss_pr_info("WLAN FW Service Disconnected: 0x%lx\n", priv->state);
 
 	icnss_clear_server(priv);
+	icnss_smmu_flush_iotlb(priv);
 
 	if (priv->psf_supported)
 		priv->last_updated_voltage = 0;
@@ -2023,6 +2086,7 @@ static int icnss_pd_restart_complete(struct icnss_priv *priv)
 
 	icnss_collect_host_dump_info(priv);
 	icnss_call_driver_shutdown(priv);
+	icnss_smmu_flush_iotlb(priv);
 
 	clear_bit(ICNSS_PDR, &priv->state);
 	clear_bit(ICNSS_REJUVENATE, &priv->state);
@@ -4559,7 +4623,7 @@ int icnss_get_soc_info(struct device *dev, struct icnss_soc_info *info)
 		return -EINVAL;
 	}
 
-	info->v_addr = priv->mem_base_va;
+	info->v_addr = READ_ONCE(priv->mem_base_va);
 	info->p_addr = priv->mem_base_pa;
 	info->chip_id = priv->chip_info.chip_id;
 	info->chip_family = priv->chip_info.chip_family;
@@ -4586,16 +4650,18 @@ EXPORT_SYMBOL(icnss_get_soc_info);
 int icnss_get_mhi_state(struct device *dev)
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
+	void __iomem *mhi_va;
 
 	if (!priv) {
 		icnss_pr_err("Platform driver not initialized\n");
 		return -EINVAL;
 	}
 
-	if (!priv->mhi_state_info_va)
+	mhi_va = READ_ONCE(priv->mhi_state_info_va);
+	if (!mhi_va)
 		return -ENOMEM;
 
-	return ioread32(priv->mhi_state_info_va);
+	return ioread32(mhi_va);
 }
 EXPORT_SYMBOL(icnss_get_mhi_state);
 
@@ -4724,16 +4790,18 @@ EXPORT_SYMBOL(icnss_is_device_awake);
 int icnss_is_pci_ep_awake(struct device *dev)
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
+	void __iomem *mhi_va;
 
 	if (!priv) {
 		icnss_pr_err("Platform driver not initialized\n");
 		return -EINVAL;
 	}
 
-	if (!priv->mhi_state_info_va)
+	mhi_va = READ_ONCE(priv->mhi_state_info_va);
+	if (!mhi_va)
 		return -ENOMEM;
 
-	return ioread32(priv->mhi_state_info_va + ICNSS_PCI_EP_WAKE_OFFSET);
+	return ioread32(mhi_va + ICNSS_PCI_EP_WAKE_OFFSET);
 }
 EXPORT_SYMBOL(icnss_is_pci_ep_awake);
 
@@ -5147,7 +5215,7 @@ int icnss_get_fw_lpass_shared_mem(struct device *dev, dma_addr_t *iova,
 {
 	struct icnss_priv *priv = dev_get_drvdata(dev);
 
-	if (!priv || !priv->fw_lpass_shared_mem)
+	if (!priv || !priv->fw_lpass_shared_mem_mapped)
 		return -EINVAL;
 
 	*iova = priv->fw_lpass_shared_mem;
@@ -5174,6 +5242,12 @@ int icnss_smmu_map(struct device *dev,
 		return -EINVAL;
 	}
 
+	if (!priv->iommu_domain) {
+		icnss_pr_err("IOMMU domain is NULL, paddr %pa, size %zu\n",
+			     &paddr, size);
+		return -ENODEV;
+	}
+
 	if (!iova_addr) {
 		icnss_pr_err("iova_addr is NULL, paddr %pa, size %zu\n",
 			     &paddr, size);
@@ -5184,9 +5258,12 @@ int icnss_smmu_map(struct device *dev,
 	iova = roundup(priv->smmu_iova_ipa_current, PAGE_SIZE);
 
 	if (of_get_property(dev->of_node, "qcom,iommu-geometry", &prop_len) &&
-	    iova >= priv->smmu_iova_ipa_start + priv->smmu_iova_ipa_len) {
-		icnss_pr_err("No IOVA space to map, iova %lx, smmu_iova_ipa_start %pad, smmu_iova_ipa_len %zu\n",
-			     iova,
+	    (iova < priv->smmu_iova_ipa_start ||
+	     len > priv->smmu_iova_ipa_len ||
+	     iova - priv->smmu_iova_ipa_start >
+	     priv->smmu_iova_ipa_len - len)) {
+		icnss_pr_err("No IOVA space to map, iova %lx, len %zu, smmu_iova_ipa_start %pad, smmu_iova_ipa_len %zu\n",
+			     iova, len,
 			     &priv->smmu_iova_ipa_start,
 			     priv->smmu_iova_ipa_len);
 		return -ENOMEM;
@@ -5229,6 +5306,12 @@ int icnss_smmu_unmap(struct device *dev,
 		return -EINVAL;
 	}
 
+	if (!priv->iommu_domain) {
+		icnss_pr_err("IOMMU domain is NULL, iova_addr %x, size %zu\n",
+			     iova_addr, size);
+		return -ENODEV;
+	}
+
 	if (!iova_addr) {
 		icnss_pr_err("iova_addr is NULL, size %zu\n",
 			     size);
@@ -5239,9 +5322,12 @@ int icnss_smmu_unmap(struct device *dev,
 		      PAGE_SIZE);
 	iova = rounddown(iova_addr, PAGE_SIZE);
 
-	if (iova >= priv->smmu_iova_ipa_start + priv->smmu_iova_ipa_len) {
-		icnss_pr_err("Out of IOVA space during unmap, iova %lx, smmu_iova_ipa_start %pad, smmu_iova_ipa_len %zu\n",
-			     iova,
+	if (iova < priv->smmu_iova_ipa_start ||
+	    len > priv->smmu_iova_ipa_len ||
+	    iova - priv->smmu_iova_ipa_start >
+	    priv->smmu_iova_ipa_len - len) {
+		icnss_pr_err("Out of IOVA space during unmap, iova %lx, len %zu, smmu_iova_ipa_start %pad, smmu_iova_ipa_len %zu\n",
+			     iova, len,
 			     &priv->smmu_iova_ipa_start,
 			     priv->smmu_iova_ipa_len);
 		return -ENOMEM;
@@ -5799,6 +5885,8 @@ static int icnss_resource_parse(struct icnss_priv *priv)
 			ret = -EINVAL;
 			goto put_clk;
 		}
+		priv->mapped_mem_base_pa = priv->mem_base_pa;
+		priv->mapped_mem_base_size = resource_size(res);
 		icnss_pr_dbg("MEM_BASE pa: %pa, va: 0x%pK\n",
 			     &priv->mem_base_pa,
 			     priv->mem_base_va);
