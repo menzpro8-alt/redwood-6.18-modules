@@ -444,6 +444,8 @@ struct dsi_panel {
 	struct gpio_desc *panel_test_gpio;
 	bool gpios_held;
 	int power_mode;
+	int mi_doze_brightness;
+	bool mi_hbm_enabled;
 	bool powered;
 	enum dsi_panel_physical_type panel_type;
 	bool need_post_on_supply;
@@ -565,6 +567,10 @@ int dsi_panel_send_privacy_dcs(struct dsi_panel *panel, int ctrl_idx,
 		struct sde_drm_privacy_layer_v1 *privacy_v1);
 
 int dsi_panel_dcs_cmd_tx(struct dsi_panel *panel, enum dsi_cmd_set_type cmd);
+
+int dsi_panel_mi_set_doze_brightness(struct dsi_panel *panel, int val);
+
+int dsi_panel_mi_set_hbm(struct dsi_panel *panel, bool on);
 
 int dsi_panel_switch_video_mode_out(struct dsi_panel *panel);
 

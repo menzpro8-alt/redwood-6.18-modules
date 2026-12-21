@@ -6562,6 +6562,198 @@ static int dsi_display_get_display_node_count(struct dsi_display *display)
 	return dsi_display_node_count;
 }
 
+static struct class *mi_disp_class;
+
+static int dsi_display_mi_apply_doze(struct dsi_display *display, int val)
+{
+	int rc = 0;
+
+	if (!display || !display->panel)
+		return -EINVAL;
+
+	if (val < 0 || val > 2)
+		return -EINVAL;
+
+	mutex_lock(&display->display_lock);
+	mutex_lock(&display->panel->panel_lock);
+	pr_info("mi_display: apply_doze val=%d init=%d power_mode=%d\n",
+		val, display->panel->panel_initialized,
+		display->panel->power_mode);
+	if (!display->panel->panel_initialized ||
+	    display->panel->power_mode == SDE_MODE_DPMS_OFF) {
+		WRITE_ONCE(display->panel->mi_doze_brightness, val);
+		mutex_unlock(&display->panel->panel_lock);
+		goto unlock;
+	}
+	mutex_unlock(&display->panel->panel_lock);
+
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_CORE_CLK | DSI_LINK_CLK, DSI_CLK_ON);
+	if (rc) {
+		DSI_ERR("[%s] failed to enable DSI clocks, rc=%d\n",
+			display->name, rc);
+		goto unlock;
+	}
+	rc = dsi_panel_mi_set_doze_brightness(display->panel, val);
+	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
+				   DSI_CORE_CLK | DSI_LINK_CLK, DSI_CLK_OFF);
+unlock:
+	mutex_unlock(&display->display_lock);
+	return rc;
+}
+
+static int dsi_display_mi_apply_hbm(struct dsi_display *display, bool on)
+{
+	int rc = 0;
+
+	if (!display || !display->panel)
+		return -EINVAL;
+
+	mutex_lock(&display->display_lock);
+	mutex_lock(&display->panel->panel_lock);
+	if (!display->panel->panel_initialized ||
+	    display->panel->power_mode == SDE_MODE_DPMS_OFF) {
+		display->panel->mi_hbm_enabled = on;
+		mutex_unlock(&display->panel->panel_lock);
+		goto unlock;
+	}
+	mutex_unlock(&display->panel->panel_lock);
+
+	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+				  DSI_CORE_CLK | DSI_LINK_CLK, DSI_CLK_ON);
+	if (rc) {
+		DSI_ERR("[%s] failed to enable DSI clocks, rc=%d\n",
+			display->name, rc);
+		goto unlock;
+	}
+	rc = dsi_panel_mi_set_hbm(display->panel, on);
+	(void)dsi_display_clk_ctrl(display->dsi_clk_handle,
+				   DSI_CORE_CLK | DSI_LINK_CLK, DSI_CLK_OFF);
+unlock:
+	mutex_unlock(&display->display_lock);
+	return rc;
+}
+
+static ssize_t doze_brightness_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%d\n", display->panel->mi_doze_brightness);
+}
+
+static ssize_t doze_brightness_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	int val, rc;
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	/* Map Xiaomi HAL enum values if 3(LBM)/4(HBM) are passed */
+	if (val == 3)
+		val = 2;
+	else if (val == 4)
+		val = 1;
+
+	rc = dsi_display_mi_apply_doze(display, val);
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(doze_brightness);
+
+static ssize_t disp_param_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	return sysfs_emit(buf, "hbm=%d doze=%d\n",
+			  display->panel->mi_hbm_enabled ? 1 : 0,
+			  display->panel->mi_doze_brightness);
+}
+
+static ssize_t disp_param_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	int param = 0, val = 0, n, rc = 0;
+
+	if (!display || !display->panel)
+		return -ENODEV;
+
+	n = sscanf(buf, "%i %i", &param, &val);
+	if (n < 1)
+		return -EINVAL;
+
+	switch (param) {
+	case 0x01: /* HBM */
+		rc = dsi_display_mi_apply_hbm(display, val > 0);
+		break;
+	case 0x02: /* Doze brightness */
+		rc = dsi_display_mi_apply_doze(display, val);
+		break;
+	default:
+		break;
+	}
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(disp_param);
+
+static struct attribute *mi_disp_dev_attrs[] = {
+	&dev_attr_doze_brightness.attr,
+	&dev_attr_disp_param.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mi_disp_dev);
+
+static void dsi_display_mi_sysfs_init(struct dsi_display *display)
+{
+	if (!display || display->mi_disp_dev)
+		return;
+
+	if (!mi_disp_class) {
+		mi_disp_class = class_create("mi_display");
+		if (IS_ERR(mi_disp_class)) {
+			DSI_ERR("failed to create mi_display class: %ld\n",
+				PTR_ERR(mi_disp_class));
+			mi_disp_class = NULL;
+			return;
+		}
+	}
+
+	display->mi_disp_dev = device_create_with_groups(mi_disp_class,
+		&display->pdev->dev, 0, display, mi_disp_dev_groups,
+		"disp-DSI-%d",
+		(display->display_type &&
+		 !strcmp(display->display_type, "secondary")) ? 1 : 0);
+	if (IS_ERR(display->mi_disp_dev)) {
+		DSI_ERR("failed to create mi_display device: %ld\n",
+			PTR_ERR(display->mi_disp_dev));
+		display->mi_disp_dev = NULL;
+	}
+}
+
+static void dsi_display_mi_sysfs_deinit(struct dsi_display *display)
+{
+	if (!display || !display->mi_disp_dev)
+		return;
+
+	device_unregister(display->mi_disp_dev);
+	display->mi_disp_dev = NULL;
+}
+
 /**
  * dsi_display_bind - bind dsi device with controlling device
  * @dev:        Pointer to base of platform device
@@ -6775,6 +6967,8 @@ static int dsi_display_bind(struct device *dev,
 		display->display_type = "primary";
 	}
 
+	dsi_display_mi_sysfs_init(display);
+
 	goto error;
 
 error_host_deinit:
@@ -6856,6 +7050,7 @@ static void dsi_display_unbind(struct device *dev,
 	}
 
 	atomic_set(&display->clkrate_change_pending, 0);
+	dsi_display_mi_sysfs_deinit(display);
 	(void)dsi_display_debugfs_deinit(display);
 
 	mutex_unlock(&display->display_lock);

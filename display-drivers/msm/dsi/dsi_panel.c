@@ -900,6 +900,12 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 	if (panel->host_config.ext_bridge_mode)
 		return 0;
 
+	if (READ_ONCE(panel->mi_doze_brightness) != 0 && bl_lvl > 0) {
+		pr_info_ratelimited("mi_display: skip normal bl=%u while doze=%d\n",
+				    bl_lvl, READ_ONCE(panel->mi_doze_brightness));
+		return 0;
+	}
+
 	DSI_DEBUG("backlight type:%d lvl:%d\n", bl->type, bl_lvl);
 	switch (bl->type) {
 	case DSI_BACKLIGHT_WLED:
@@ -2604,6 +2610,13 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"Privacy layer not parsed from DTSI, generated dynamically",
 	"Brightness not parsed from DTSI, generated dynamically",
 	"qcom,mdss-dsi-custom-on-command",
+	"mi,mdss-dsi-hbm-on-command",
+	"mi,mdss-dsi-hbm-off-command",
+	"mi,mdss-dsi-doze-hbm-command",
+	"mi,mdss-dsi-doze-lbm-command",
+	"mi,mdss-dsi-doze-hbm-nolp-command",
+	"mi,mdss-dsi-doze-lbm-nolp-command",
+	"mi,mdss-dsi-pre-doze-to-off-command",
 };
 
 /**
@@ -2665,6 +2678,13 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"Privacy layer not parsed from DTSI, generated dynamically",
 	"Brightness not parsed from DTSI, generated dynamically",
 	"qcom,mdss-dsi-custom-on-command-state",
+	"mi,mdss-dsi-hbm-on-command-state",
+	"mi,mdss-dsi-hbm-off-command-state",
+	"mi,mdss-dsi-doze-hbm-command-state",
+	"mi,mdss-dsi-doze-lbm-command-state",
+	"mi,mdss-dsi-doze-hbm-nolp-command-state",
+	"mi,mdss-dsi-doze-lbm-nolp-command-state",
+	"mi,mdss-dsi-pre-doze-to-off-command-state",
 };
 
 /**
@@ -5972,6 +5992,12 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		if (rc)
 			DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
 				panel->name, rc);
+		else if (panel->mi_doze_brightness == 1 && panel->cur_mode &&
+			 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_HBM].count)
+			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM, false);
+		else if (panel->mi_doze_brightness == 2 && panel->cur_mode &&
+			 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM].count)
+			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM, false);
 	}
 
 exit:
@@ -5997,6 +6023,12 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		if (rc)
 			DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
 				panel->name, rc);
+		else if (panel->mi_doze_brightness == 1 && panel->cur_mode &&
+			 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_HBM].count)
+			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM, false);
+		else if (panel->mi_doze_brightness == 2 && panel->cur_mode &&
+			 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM].count)
+			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM, false);
 	}
 
 exit:
@@ -6048,10 +6080,85 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 	     panel->power_mode == SDE_MODE_DPMS_LP2))
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_NORMAL);
-	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
+
+	if (panel->mi_doze_brightness == 1 && panel->cur_mode &&
+	    panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_HBM_NOLP].count)
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_HBM_NOLP, false);
+	else if (panel->mi_doze_brightness == 2 && panel->cur_mode &&
+		 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM_NOLP].count)
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_DOZE_LBM_NOLP, false);
+	else
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP, false);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
+	else
+		panel->mi_doze_brightness = 0;
+exit:
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+int dsi_panel_mi_set_doze_brightness(struct dsi_panel *panel, int val)
+{
+	enum dsi_cmd_set_type cmd;
+	int rc = 0;
+
+	if (!panel)
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized) {
+		panel->mi_doze_brightness = val;
+		goto exit;
+	}
+
+	if (val == 1) {
+		cmd = DSI_CMD_SET_MI_DOZE_HBM;
+	} else if (val == 2) {
+		cmd = DSI_CMD_SET_MI_DOZE_LBM;
+	} else if (val == 0) {
+		if (panel->mi_doze_brightness == 1 && panel->cur_mode &&
+		    panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_HBM_NOLP].count)
+			cmd = DSI_CMD_SET_MI_DOZE_HBM_NOLP;
+		else if (panel->mi_doze_brightness == 2 && panel->cur_mode &&
+			 panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM_NOLP].count)
+			cmd = DSI_CMD_SET_MI_DOZE_LBM_NOLP;
+		else
+			cmd = DSI_CMD_SET_NOLP;
+	} else {
+		rc = -EINVAL;
+		goto exit;
+	}
+
+	rc = dsi_panel_tx_cmd_set(panel, cmd, false);
+	pr_info("mi_display: %s val=%d cmd=%d rc=%d\n",
+		__func__, val, cmd, rc);
+	if (!rc)
+		WRITE_ONCE(panel->mi_doze_brightness, val);
+exit:
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
+int dsi_panel_mi_set_hbm(struct dsi_panel *panel, bool on)
+{
+	enum dsi_cmd_set_type cmd;
+	int rc = 0;
+
+	if (!panel)
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized) {
+		panel->mi_hbm_enabled = on;
+		goto exit;
+	}
+
+	cmd = on ? DSI_CMD_SET_MI_HBM_ON : DSI_CMD_SET_MI_HBM_OFF;
+	rc = dsi_panel_tx_cmd_set(panel, cmd, false);
+	if (!rc)
+		panel->mi_hbm_enabled = on;
 exit:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -7568,9 +7675,14 @@ int dsi_panel_disable(struct dsi_panel *panel)
 		 */
 		if (dsi_panel_is_type_oled(panel) &&
 			(panel->power_mode == SDE_MODE_DPMS_LP1 ||
-			panel->power_mode == SDE_MODE_DPMS_LP2))
+			panel->power_mode == SDE_MODE_DPMS_LP2)) {
+			if (panel->cur_mode &&
+			    panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_PRE_DOZE_TO_OFF].count)
+				dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_PRE_DOZE_TO_OFF, false);
 			dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 				"ibb", REGULATOR_MODE_STANDBY);
+		}
+		panel->mi_doze_brightness = 0;
 		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_OFF, false);
 		if (rc) {
 			/*

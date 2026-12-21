@@ -328,6 +328,7 @@ struct dsi_display {
 
 	/* DEBUG FS */
 	struct dentry *root;
+	struct device *mi_disp_dev;
 
 	bool misr_enable;
 	u32 misr_frame_count;
